@@ -16,6 +16,10 @@ Steps:
    (the route is driven counter-clockwise only).
 6. Arrive: slow down near the goal, stop just before it, verify the goal photo against the live
    frame (LightGlue inliers), turn in place to face it, verify again.
+7. Obstacles: new cones (colour + shape, minus coloured things the recorded drives already saw there)
+   and, with the depth check, anything standing in the lane. Slow down within 2.5 m; within 1.4 m stop
+   and step around it (nav.avoid). An obstacle at the goal itself (e.g. the cone in the goal photo) is
+   not avoided: the rover stops in front of it and arrives as usual.
 
 `shadow=True` runs every decision without moving the rover: commands are logged, not obeyed, and
 corners are skipped. With ReplayRobot this replays a recorded drive offline; with SdkRobot(dry_run=True)
@@ -38,7 +42,8 @@ from ..data.quality import LOW_DETAIL, LiveFrameCheck
 from ..localize.goal import GoalConfig, GoalResult, locate_goal
 from ..localize.route_filter import FilterConfig, RouteFilter
 from ..mapping.build import FRAME_LAG_S
-from ..vision.cones import detect_cones, remove_cones
+from ..vision.cones import KnownBlobs, cone_mask, find_cones, remove_cones
+from .avoid import AvoidConfig, Avoider, Obstacle, ObstacleVotes, lane_obstacle
 from .odometer import Odometer
 from .robot import Frame, Robot
 from .safety import SafetyConfig, SafetyMonitor
@@ -70,13 +75,19 @@ class NavConfig:
     arrive_window_m: float = 6.0
     arrive_stop_before_m: float = 1.0  # stop short of the goal: creeping forward fixes an early stop, nothing fixes a late one
     arrive_min_inliers: int = 34
+    peak_drop: float = 0.5  # the goal-photo match fell below half its peak ...
+    peak_past_m: float = 0.75  # ... and the rover is this far beyond where it peaked
     facing_tol_deg: float = 10.0
     creep_step_m: float = 0.5
     creep_max_m: float = 2.5
     # Safety
     retry_wait_s: float = 3.0
     max_retries: int = 3
-    obstacle_wait_s: float = 30.0
+    # Obstacles (cones, boxes, people) in the lane
+    obstacle_caution_m: float = 2.5  # slow down
+    avoid_trigger_m: float = 1.4  # stop and step around it (stops ~1 m away at approach speed)
+    goal_obstacle_stop_m: float = 0.6  # an obstacle at the goal itself: stop this far from it
+    obstacle_wait_s: float = 30.0  # blocked part-way round: wait this long for it to move
     max_runtime_s: float = 900.0
 
 
@@ -99,31 +110,43 @@ class Perception:
     shape, filled in before MegaLoc and masked out of keypoint matching (see experiments/cone_test).
     """
 
-    def __init__(self, route_map, megaloc, verifier, cache: int = 96, handle_cones: bool = True) -> None:
+    def __init__(self, route_map, megaloc, verifier, cache: int = 96, handle_cones: bool = True,
+                 known: KnownBlobs | None = None) -> None:
         self.map = route_map
         self.megaloc = megaloc
         self.verifier = verifier
         self.handle_cones = handle_cones
+        self.known = known
         self.cache: OrderedDict = OrderedDict()
         self.cache_size = cache
         self.front = route_map.front_f32()
         nodes = route_map.nodes
         self.straight = nodes["turn"] < 0
 
-    def clean(self, image: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
-        """(image with cones filled in, keypoint mask with 0 on cones); unchanged if none found."""
+    def new_cones(self, image: np.ndarray, s: float | None = None) -> list[dict]:
+        """Cones in the image that were not there when the route was recorded (needs the route position
+        s to tell; without it every cone-like blob counts)."""
         if not self.handle_cones:
-            return image, None
-        cones = detect_cones(image)
-        if not cones.any():
-            return image, None
-        return remove_cones(image, cones), cv2.bitwise_not(cones)
+            return []
+        cones = find_cones(image)
+        if cones and self.known is not None and s is not None and np.isfinite(s):
+            cones = self.known.new_only(s, cones)
+        return cones
 
-    def describe(self, image: np.ndarray) -> np.ndarray:
-        return self.megaloc([self.clean(image)[0]])[0]
+    def clean(self, image: np.ndarray, s: float | None = None, cones: list | None = None):
+        """(image with new cones filled in, keypoint mask with 0 on them, the cones). With no cone found
+        the image is returned untouched and the mask is None: the pipeline is exactly as without cones."""
+        cones = self.new_cones(image, s) if cones is None else cones
+        if not cones:
+            return image, None, []
+        mask = cone_mask(cones, image.shape)
+        return remove_cones(image, mask), cv2.bitwise_not(mask), cones
 
-    def features(self, image: np.ndarray):
-        return self.verifier.features(image, self.clean(image)[1])
+    def describe(self, image: np.ndarray, s: float | None = None) -> np.ndarray:
+        return self.megaloc([self.clean(image, s)[0]])[0]
+
+    def features(self, image: np.ndarray, s: float | None = None):
+        return self.verifier.features(image, self.clean(image, s)[1])
 
     def node_features(self, i: int):
         if i in self.cache:
@@ -154,19 +177,26 @@ class Navigator:
                  cfg: NavConfig | None = None, filter_cfg: FilterConfig | None = None,
                  goal_cfg: GoalConfig | None = None, turn_cfg: TurnConfig | None = None,
                  safety_cfg: SafetyConfig | None = None, obstacle_check=None, shadow: bool = False,
-                 log_dir: str | Path | None = None, use_rear: bool = True, handle_cones: bool = True) -> None:
+                 log_dir: str | Path | None = None, use_rear: bool = True, handle_cones: bool = True,
+                 known_blobs: KnownBlobs | None = None, avoid_cfg: AvoidConfig | None = None) -> None:
         self.robot = robot
         self.map = route_map
         self.cfg = cfg or NavConfig()
         self.goal_cfg = goal_cfg
-        self.perception = Perception(route_map, megaloc, verifier, handle_cones=handle_cones)
+        if handle_cones and known_blobs is None:
+            known_blobs = KnownBlobs(route_map)  # ~30 s; pass a cached one (run.py does)
+        self.perception = Perception(route_map, megaloc, verifier, handle_cones=handle_cones, known=known_blobs)
         self.verifier = verifier
         odometry = odometry or OdometryModel()
         self.odometer = Odometer(odometry)
         self.filter = RouteFilter(route_map, filter_cfg)
         self.turner = TurnController(robot, TurnModel(odometry.deg_per_s_per_angular, odometry.turn_dead_time_s),
                                      turn_cfg)
-        self.safety = SafetyMonitor(safety_cfg, obstacle_check)
+        self.safety = SafetyMonitor(safety_cfg)
+        self.obstacle_check = obstacle_check  # camera depth free-space check (optional)
+        self.avoid_cfg = avoid_cfg or AvoidConfig()
+        self.votes = ObstacleVotes()
+        self.goal_cones: list = []
         self.shadow = shadow
         self.use_rear = use_rear and route_map.rear is not None
         self.check = LiveFrameCheck()
@@ -214,8 +244,9 @@ class Navigator:
             return float("nan")
         return self.estimate["s"] + self.odometer.distance - self.odometer.at(self.last_capture)
 
-    def sense(self) -> Frame | None:
-        """One tick of sensing. Returns the frame if it is new (and updates the filter with it)."""
+    def sense(self, update_filter: bool = True) -> Frame | None:
+        """One tick of sensing. Returns the frame if it is new (and updates the filter with it, unless
+        update_filter is False: during an avoidance manoeuvre the view faces away from the route)."""
         robot = self.robot
         now = robot.now()
         telemetry = robot.telemetry() or {}
@@ -234,10 +265,20 @@ class Navigator:
         if info["repeat"]:
             return None
         capture = frame.received - self.cfg.frame_lag_s
+        frame.capture = capture
+        frame.info = info
+        if not update_filter:
+            s_now = self.position_now()
+            frame.s_capture = s_now - (self.odometer.distance - self.odometer.at(capture)) if np.isfinite(s_now) else float("nan")
+            frame.cones = self.perception.new_cones(frame.image, frame.s_capture if self.estimate["localized"] else None)
+            return frame
         if self.last_capture is not None:
             self.filter.predict(max(self.odometer.at(capture) - self.odometer.at(self.last_capture), 0.0))
         self.last_capture = capture
-        cleaned, frame.mask = self.perception.clean(frame.image)
+        prior = self.filter.estimate()
+        frame.s_capture = prior["s"]
+        known_s = prior["s"] if self.estimate["localized"] else None
+        cleaned, frame.mask, frame.cones = self.perception.clean(frame.image, known_s)
         frame.desc = self.perception.megaloc([cleaned])[0]
         rear_desc = None
         if self.use_rear:
@@ -249,15 +290,41 @@ class Navigator:
         self.estimate = self.filter.estimate()
         self.estimate["localized"] = bool(self.estimate["localized"] and
                                           self.estimate["spread_m"] <= self.cfg.localized_spread_m)
-        frame.info = info
         return frame
+
+    def perceive(self, frame: Frame) -> Obstacle | None:
+        """The nearest obstacle in the rover's lane in this frame: new cones (colour detector, always
+        on) and anything standing on the floor within 1 m (depth check, if enabled). Things beyond the next
+        corner are ignored (the rover turns before reaching them), as are walls in the last metres
+        before a corner (expected there)."""
+        s = getattr(frame, "s_capture", float("nan"))
+        upcoming = self.map.next_turn(s - 1.0) if np.isfinite(s) else None
+        depth = None
+        if self.obstacle_check is not None and (upcoming is None or s < upcoming["s_start"] - self.cfg.corner_slow_m / 2):
+            depth = self.obstacle_check(frame.image)
+            # The depth check is a close-range backup (cones come from the colour detector at any
+            # range): it only counts when a real share of the lane is occupied within 1 m. At longer
+            # range it misjudges ~10% of clear frames (patterned floors), at this setting ~3%.
+            depth = depth if depth.blocked else None
+        ob = lane_obstacle(getattr(frame, "cones", []), depth, self.avoid_cfg.lane_m)
+        if ob is not None and upcoming is not None and np.isfinite(s) and s + ob.distance > upcoming["s_start"] + 0.3:
+            return None
+        return ob
 
     # --- steps --------------------------------------------------------------------------------
     def find_goal(self, image: np.ndarray) -> GoalResult:
-        cleaned, mask = self.perception.clean(image)
+        cleaned, mask, cones = self.perception.clean(image)
         result = locate_goal(cleaned, self.map, self.perception.megaloc, self.verifier, self.goal_cfg, mask=mask,
                              node_features=self.perception.node_features)
-        self.log("goal", **result.to_dict())
+        if cones and result.status != "not_found" and self.perception.known is not None:
+            # Were the masked "cones" part of the place (a bin, a door)? Then look again without masking
+            new = self.perception.known.new_only(result.s, cones)
+            if len(new) < len(cones):
+                cleaned, mask, cones = self.perception.clean(image, cones=new)
+                result = locate_goal(cleaned, self.map, self.perception.megaloc, self.verifier, self.goal_cfg,
+                                     mask=mask, node_features=self.perception.node_features)
+        self.goal_cones = [{k: v for k, v in c.items() if k != "blob"} for c in cones]
+        self.log("goal", cones=self.goal_cones, **result.to_dict())
         return result
 
     def facing_backwards(self, desc: np.ndarray) -> bool:
@@ -386,20 +453,29 @@ class Navigator:
             frame = self.sense()
             now = robot.now()
             s = self.position_now()
+            obstacle_near = False
             if frame is not None:
-                # Walls ahead are expected in the last metres before a corner, where the rover stops anyway
-                upcoming = self.map.next_turn(s - 1.0) if np.isfinite(s) else None
-                if upcoming is None or s < upcoming["s_start"] - cfg.corner_slow_m / 2:
-                    self.safety.check_frame(frame)
+                ob = self.votes.add(self.perceive(frame))
+                if ob is not None:
+                    ahead = ob.distance - (self.odometer.distance - self.odometer.at(frame.capture))
+                    s_obs = frame.s_capture + ob.distance
+                    at_goal = final and goal_feats is not None and np.isfinite(s_obs) and s_obs >= target_s - 1.5
+                    self.log("obstacle", distance=round(ahead, 2), left=round(ob.left, 2), right=round(ob.right, 2),
+                             source=ob.source, s_obs=s_obs, at_goal=at_goal)
+                    obstacle_near = ahead <= self.avoid_cfg_caution_m
+                    if not self.shadow and at_goal and ahead <= cfg.goal_obstacle_stop_m:
+                        # It stands at the goal (e.g. the cone in the goal photo): stop here and arrive
+                        self.stop()
+                        return "reached"
+                    if not self.shadow and not at_goal and ahead <= cfg.avoid_trigger_m:
+                        outcome = self.avoid()
+                        if outcome == "failed":
+                            return "aborted:blocked"
+                        continue
             reason = self.safety.check(now)
             if reason != "ok" and not self.shadow:
                 self.stop()
-                self.log("safety_stop", reason=reason, s=s, obstacle_m=self.safety.obstacle_m)
-                if reason == "obstacle":
-                    # Wait for it to move (a person) or give up (it stays): never drive into it
-                    if not self.wait_until_clear():
-                        return "aborted:blocked"
-                    continue
+                self.log("safety_stop", reason=reason, s=s)
                 retries += 1
                 if retries > cfg.max_retries:
                     return f"aborted:{reason}"
@@ -407,7 +483,7 @@ class Navigator:
                 while robot.now() - waited < cfg.retry_wait_s:
                     self.sense()
                     robot.sleep(cfg.tick_s)
-                self.safety = SafetyMonitor(self.safety.cfg, self.safety.obstacle_check)
+                self.safety = SafetyMonitor(self.safety.cfg)
                 continue
             if not self.estimate["localized"]:
                 not_localized_since = not_localized_since or now
@@ -422,6 +498,13 @@ class Navigator:
                 if goal_feats is not None and np.isfinite(s) and s >= target_s - cfg.arrive_window_m:
                     m = self.verifier.match(self.verifier.features(frame.image, frame.mask), goal_feats)
                     self.approach_log.append((self.estimate["s"], m.inliers, m.heading_deg()))
+                    if self.passed_goal_peak():
+                        # The live view matched the goal photo best a little way back: the goal is
+                        # there, even if the looked-up position is further on (a close cone, a long
+                        # featureless corridor). Stop now rather than drive away from it.
+                        self.stop()
+                        self.log("goal_peak_passed", peak=max(self.approach_log, key=lambda r: r[1]), s=s)
+                        return "reached"
                 self.log("tick", s=s, frame_s=self.estimate["s"], spread=self.estimate["spread_m"],
                          conf=self.estimate["confidence"], localized=self.estimate["localized"],
                          low_info=frame.low_info, motion=frame.info["motion"], cmd=self.command_now,
@@ -442,7 +525,7 @@ class Navigator:
             near_goal = np.isfinite(s) and s >= target_s - cfg.arrive_window_m
             if not self.estimate["localized"]:
                 speed = cfg.creep
-            elif near_corner or near_goal:
+            elif near_corner or near_goal or obstacle_near:
                 speed = cfg.approach
             else:
                 speed = cfg.cruise
@@ -451,23 +534,93 @@ class Navigator:
         self.stop()
         return "timeout"
 
+    @property
+    def avoid_cfg_caution_m(self) -> float:
+        return self.cfg.obstacle_caution_m
+
+    def measure_obstacle(self, frames: int = 3, timeout: float = 4.0) -> Obstacle | None:
+        """Standing still: the obstacle from a few fresh frames (median), or None if none is seen."""
+        robot = self.robot
+        seen, found, deadline = 0, [], robot.now() + timeout
+        while seen < frames and robot.now() < deadline:
+            frame = self.sense(update_filter=False)
+            if frame is not None:
+                seen += 1
+                ob = self.perceive(frame)
+                if ob is not None:
+                    found.append(ob)
+            robot.sleep(self.cfg.tick_s)
+        if len(found) < max(1, frames // 2 + 1):
+            return None
+        return Obstacle(float(np.median([o.distance for o in found])), float(np.median([o.left for o in found])),
+                        float(np.median([o.right for o in found])), found[-1].source)
+
+    def avoid(self) -> str:
+        """Stop, measure the obstacle, step around it. 'passed', 'gone' or 'failed'."""
+        robot = self.robot
+        self.stop()
+        self.turner.settle(robot.now())
+        ob = self.measure_obstacle()
+        if ob is None:
+            self.log("obstacle_gone")
+            self.votes.clear()
+            return "gone"
+        turner = TurnController(robot, self.turner.model, TurnConfig(tolerance_deg=5.0, first_fraction=0.9,
+                                                                    wait_for_video=False))
+        def route_heading(frame):
+            node = self.perception.best_node(self.filter.estimate()["s"], self.perception.describe(frame.image))
+            if node is None:
+                return None
+            heading, inliers = self.perception.heading_to(self.perception.features(frame.image), node)
+            return heading if inliers >= self.cfg.heading_min_inliers and np.isfinite(heading) else None
+
+        avoider = Avoider(robot, self.odometer, turner, self.avoid_cfg, command=self.command,
+                          sense=lambda: self.sense(update_filter=False), perceive=self.perceive,
+                          on_progress=lambda ds: self.filter.predict(max(ds, 0.0)), route_heading=route_heading)
+        sides = [None, "right" if ob.centre > 0.05 else "left"]  # planned side first, then the other
+        for attempt, side in enumerate(sides):
+            report = avoider.run(ob, prefer=side)
+            self.log("avoid", attempt=attempt, obstacle=asdict(ob), **{k: v for k, v in asdict(report).items()})
+            self.last_capture, self.last_frame = None, robot.frame()
+            self.votes.clear()
+            if report.success:
+                self.estimate = self.filter.estimate()
+                return "passed"
+            # Blocked part-way (a wall, another obstacle): wait for it to move, then try again
+            if not self.wait_until_clear():
+                return "failed"
+            ob = self.measure_obstacle()
+            if ob is None:
+                return "gone"
+        return "failed"
+
     def wait_until_clear(self) -> bool:
-        """Stopped for an obstacle: True once 3 new frames in a row show the lane clear."""
+        """Stopped: True once 3 new frames in a row show nothing within the trigger distance."""
         cfg, robot = self.cfg, self.robot
-        start, clear, last = robot.now(), 0, None
+        self.stop()
+        start, clear = robot.now(), 0
         while robot.now() - start < cfg.obstacle_wait_s:
-            frame = self.sense()
-            if frame is not None and frame is not last:
-                last = frame
-                result = self.safety.obstacle_check(frame.image)
-                clear = 0 if result.blocked else clear + 1
+            frame = self.sense(update_filter=False)
+            if frame is not None:
+                ob = self.perceive(frame)
+                clear = 0 if ob is not None and ob.distance <= cfg.avoid_trigger_m else clear + 1
                 if clear >= 3:
-                    self.safety.obstacle_hits.clear()
                     self.log("obstacle_cleared", waited=round(robot.now() - start, 1))
                     return True
             robot.sleep(cfg.tick_s)
         self.log("obstacle_timeout", waited=cfg.obstacle_wait_s)
         return False
+
+    def passed_goal_peak(self) -> bool:
+        """The match with the goal photo rose to a clear peak and has fallen for 3 frames since."""
+        log, cfg = self.approach_log, self.cfg
+        if len(log) < 5:
+            return False
+        k = int(np.argmax([r[1] for r in log]))
+        peak = log[k][1]
+        after = [r[1] for r in log[k + 1:]]
+        return (peak >= 2 * cfg.arrive_min_inliers and len(after) >= 3 and max(after[-3:]) < cfg.peak_drop * peak
+                and log[-1][0] - log[k][0] >= cfg.peak_past_m)
 
     def verify_goal(self, goal_feats) -> tuple[int, float]:
         """Best inliers and heading over a few fresh frames while standing still."""
@@ -498,6 +651,10 @@ class Navigator:
             # The approach log tells whether the best match is still ahead
             ahead = [r for r in self.approach_log if r[1] > inliers * 1.2]
             if inliers >= 3 * cfg.arrive_min_inliers and not ahead:
+                break
+            ob = self.measure_obstacle(frames=2)
+            if ob is not None and ob.distance <= cfg.creep_step_m + cfg.goal_obstacle_stop_m:
+                self.log("arrive_creep_blocked", distance=round(ob.distance, 2))
                 break
             start = self.odometer.distance
             while self.odometer.distance - start < cfg.creep_step_m:

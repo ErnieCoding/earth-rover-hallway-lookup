@@ -3,8 +3,9 @@
     python -m rovernav.experiments.obstacle_test --frames 150
 
 clear       recorded corridor frames away from corners (the lane should be free)
-cone_near   a synthetic cone in the lane 0.5-0.9 m ahead (should stop)
-cone_far    a synthetic cone in the lane 2-4 m ahead (should not stop yet)
+cone_near   a synthetic cone (rover height, red/yellow/green/blue) in the lane 0.5-0.9 m ahead
+cone_mid    the same 1-2 m ahead (the range where the rover slows down and decides to step around)
+cone_far    the same 3-4.5 m ahead (beyond the 2.5 m look-ahead: should not be reported yet)
 corner      frames at a corner's start, facing the end wall (reported, distance unknown)
 """
 
@@ -20,7 +21,7 @@ import numpy as np
 
 from ..config import OUTPUTS_DIR
 from ..mapping.route_map import RouteMap
-from ..vision.cones import Cone, draw_cone
+from ..vision.cones import draw_cone, random_cone
 from ..vision.obstacles import FreeSpace, clear_frames
 
 
@@ -39,7 +40,7 @@ def main() -> None:
     reference = clear_frames(route_map, np.random.default_rng(1), 200)
     free.fit_floor([route_map.image(int(i)) for i in reference], save=None)
     picks = clear_frames(route_map, rng, args.frames, exclude=reference)
-    rows = {"clear": [], "cone_near": [], "cone_far": [], "corner": []}
+    rows = {"clear": [], "cone_near": [], "cone_mid": [], "cone_far": [], "corner": []}
     examples = []
     started = time.time()
     for k, i in enumerate(picks):
@@ -47,15 +48,14 @@ def main() -> None:
         r = free(image)
         rows["clear"].append({"node": int(i), "blocked": r.blocked, "fraction": r.lane_fraction,
                               "nearest": r.nearest_m})
-        for kind, near in (("cone_near", (0.5, 0.9)), ("cone_far", (2.0, 4.0))):
-            d = rng.uniform(*near)
-            height = rng.choice([0.45, 0.70])
-            cone = Cone(distance=d, lateral=rng.uniform(-0.1, 0.1), height=height,
-                        base_radius=0.12 if height < 0.5 else 0.17, brightness=rng.uniform(0.7, 1.05))
+        for kind, near in (("cone_near", (0.5, 0.9)), ("cone_mid", (1.0, 2.0)), ("cone_far", (3.0, 4.5))):
+            cone = random_cone(rng, near=near, lateral=(-0.1, 0.1))
+            d = cone.distance
             coned, _ = draw_cone(image, cone, rng)
             r = free(coned, keep_depth=k < 3)
             rows[kind].append({"node": int(i), "true_m": d, "blocked": r.blocked, "fraction": r.lane_fraction,
-                               "nearest": r.nearest_m})
+                               "nearest": r.nearest_m, "left": r.left_m, "right": r.right_m,
+                               "true_left": cone.lateral - cone.base_radius, "true_right": cone.lateral + cone.base_radius})
             if k < 3 and r.depth is not None:
                 vis = cv2.applyColorMap(np.clip(255 - r.depth / 6.0 * 255, 0, 255).astype(np.uint8), cv2.COLORMAP_TURBO)
                 vis[r.standing] = (vis[r.standing] * 0.4 + np.array([255, 255, 255]) * 0.6).astype(np.uint8)
@@ -77,10 +77,17 @@ def main() -> None:
             continue
         blocked = np.array([x["blocked"] for x in r])
         entry = {"frames": len(r), "blocked_rate": round(float(blocked.mean()), 3)}
+        seen = np.array([np.isfinite(x["nearest"]) for x in r])
+        entry["seen_within_look_m"] = round(float(seen.mean()), 3)
+        entry["within_1_4m"] = round(float(np.mean([x["nearest"] <= 1.4 for x in r])), 3)
         if kind.startswith("cone"):
             found = [x for x in r if np.isfinite(x["nearest"])]
             if found:
                 entry["distance_error_median_m"] = round(float(np.median([abs(x["nearest"] - x["true_m"]) for x in found])), 2)
+                sides = [max(abs(x["left"] - x["true_left"]), abs(x["right"] - x["true_right"])) for x in found
+                         if np.isfinite(x["left"])]
+                if sides:
+                    entry["side_error_median_m"] = round(float(np.median(sides)), 2)
         summary[kind] = entry
     print(json.dumps(summary, indent=1))
     args.out.parent.mkdir(parents=True, exist_ok=True)

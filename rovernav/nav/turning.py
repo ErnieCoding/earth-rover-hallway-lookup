@@ -48,7 +48,9 @@ class TurnConfig:
     settle_min_s: float = 0.8  # earliest "settled" after the stop, if the video showed the motion end
     settle_quiet_s: float = 2.2  # if no motion was seen: command delay + spin-down + oldest frame age
     settle_max_s: float = 6.0  # give up waiting (frozen video); the gyro reading is still used
-    stopped_after_s: float = 1.3  # a stop has surely taken effect this long after it was sent
+    stopped_after_s: float = 1.6  # a stop has surely taken effect (command delay <= 1.0 s + spin-down)
+    bias_window_s: float = 0.3  # and the gyro must have delivered this much still time after that
+    wait_for_video: bool = True  # False: settle on the gyro alone (gyro-only turns, ~1 s faster)
     still_frames: int = 2
     max_pulses: int = 8
     vision_trust_deg: float = 25.0  # ignore a vision reading this far from the gyro's
@@ -120,8 +122,8 @@ class TurnController:
             # The gyro must also have delivered samples from after the rotation ended, or its
             # heading misses the end of the turn (samples come in bursts, 0.4-0.9 s late)
             gyro = getattr(robot, "gyro", None)
-            gyro_done = gyro is None or (gyro.latest_sample_t or -np.inf) >= since + cfg.stopped_after_s
-            done = video_still and gyro_done
+            gyro_done = gyro is None or (gyro.latest_sample_t or -np.inf) >= since + cfg.stopped_after_s + cfg.bias_window_s
+            done = (video_still or not cfg.wait_for_video) and gyro_done
             if done or waited > cfg.settle_max_s:
                 if gyro is not None:
                     # Samples surely taken at rest: after the stop reached the wheels and spun down

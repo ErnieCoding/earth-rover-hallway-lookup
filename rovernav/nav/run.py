@@ -42,8 +42,9 @@ def main() -> None:
                         help="drop the replayed drive's own keyframes from the map (a fair test)")
     parser.add_argument("--cruise", type=float, default=NavConfig.cruise)
     parser.add_argument("--no-rear", action="store_true", help="ignore the rear camera")
-    parser.add_argument("--obstacles", action="store_true", help="stop for obstacles seen by the camera")
-    parser.add_argument("--no-cone-handling", action="store_true", help="do not mask traffic cones")
+    parser.add_argument("--no-depth-obstacles", action="store_true",
+                        help="skip the depth-based obstacle check (cones are still found by colour)")
+    parser.add_argument("--no-cone-handling", action="store_true", help="ignore cones entirely")
     parser.add_argument("--device", default=None)
     parser.add_argument("--log-dir", type=Path, default=None)
     args = parser.parse_args()
@@ -57,12 +58,22 @@ def main() -> None:
     goal = load_image(args.goal)
     log_dir = args.log_dir or OUTPUTS_DIR / "nav" / time.strftime("%Y%m%d-%H%M%S")
     obstacle_check = None
-    if args.obstacles:
-        from ..vision.obstacles import FreeSpace
+    if not args.no_depth_obstacles:
+        from ..vision.obstacles import FLOOR_REFERENCE, FreeSpace
 
-        obstacle_check = FreeSpace(device=args.device)
-        if obstacle_check.floor is None:
-            raise SystemExit("--obstacles needs a floor reference: python -m rovernav.vision.obstacles --fit")
+        if FLOOR_REFERENCE.exists():
+            obstacle_check = FreeSpace(device=args.device)
+        else:
+            print("No floor reference for the depth obstacle check (python -m rovernav.vision.obstacles --fit);"
+                  " continuing with cones found by colour only.")
+    known = None
+    if not args.no_cone_handling:
+        from ..vision.cones import KnownBlobs
+
+        # Coloured things already in the recorded drives (cached next to the map). A replay that leaves
+        # its own drive out of the map must not use the cache, which includes that drive.
+        cache = None if args.replay is not None and args.exclude_replayed else args.map.with_suffix(".cones.json")
+        known = KnownBlobs(route_map, cache)
 
     shadow = args.dry_run or args.replay is not None
     if args.replay is not None:
@@ -80,7 +91,7 @@ def main() -> None:
             cfg.frame_lag_s = float(measured)
     navigator = Navigator(robot, route_map, megaloc, verifier, odometry, cfg, shadow=shadow,
                           log_dir=log_dir, use_rear=not args.no_rear, obstacle_check=obstacle_check,
-                          handle_cones=not args.no_cone_handling)
+                          handle_cones=not args.no_cone_handling, known_blobs=known)
     try:
         result = navigator.run(goal)
     except KeyboardInterrupt:

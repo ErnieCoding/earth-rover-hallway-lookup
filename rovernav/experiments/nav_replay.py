@@ -22,6 +22,7 @@ import numpy as np
 from ..config import LOGS_DIR, OUTPUTS_DIR
 from ..data.odometry import OdometryModel
 from ..data.runs import Run
+from ..vision.cones import Cone, draw_cone
 from ..mapping.route_map import RouteMap
 from ..nav.navigator import NavConfig, Navigator
 from ..nav.replay_robot import ReplayRobot
@@ -35,17 +36,43 @@ def truth_of(route_map: RouteMap, name: str):
     return lambda i: float(np.interp(i, nodes["frame"][order], nodes["s"][order])), nodes
 
 
+def cone_hook(route_map: RouteMap, truth, cones: list):
+    """Draw fixed cones (route position, lateral offset, Cone template) into a replayed drive's frames,
+    at the distance each frame's true route position implies, if no corner lies in between."""
+    from ..vision.cones import draw_cone
+
+    def hook(image, index):
+        s = truth(index)
+        for s_cone, lateral, template in sorted(cones, key=lambda c: -c[0]):
+            d = s_cone - s
+            corner_between = any(s < t["s_start"] < s_cone for t in route_map.turns)
+            if 0.4 < d < 6.0 and not corner_between:
+                cone = Cone(**{**template.__dict__, "distance": d, "lateral": lateral})
+                image, _ = draw_cone(image, cone, np.random.default_rng(index))
+        return image
+    return hook
+
+
 def case(full_map: RouteMap, drive: str, goal_drive: str, goal_s: float, megaloc, verifier, logs: Path,
-         out: Path) -> dict:
+         out: Path, cones: bool = False) -> dict:
     truth, _ = truth_of(full_map, drive)
     _, goal_nodes = truth_of(full_map, goal_drive)
     k = int(np.argmin(np.abs(goal_nodes["s"] - goal_s)))
     goal_frame, goal_true_s = int(goal_nodes["frame"][k]), float(goal_nodes["s"][k])
     excluded = sorted({drive, goal_drive})
     route_map = full_map.without_run(*excluded)
-    robot = ReplayRobot(logs / f"{drive}.h5")
     with Run(logs / f"{goal_drive}.h5") as run:
         goal_image = run.front(goal_frame)
+    hook, placed = None, []
+    if cones:
+        # One cone in the middle of the path well before the goal (to be avoided), one standing at the
+        # goal 1.5 m ahead of where the goal photo was taken (in the photo too; to be stopped at)
+        template = Cone(1.0, 0.0, height=0.3, base_radius=0.1, colour="blue", bands=False, base=True)
+        placed = [(goal_true_s - 12.0, 0.05, template), (goal_true_s + 1.5, -0.05, Cone(**{**template.__dict__, "colour": "red"}))]
+        goal_image, _ = draw_cone(goal_image, Cone(**{**placed[1][2].__dict__, "distance": 1.5, "lateral": -0.05}),
+                                  np.random.default_rng(0))
+        hook = cone_hook(full_map, truth, placed)
+    robot = ReplayRobot(logs / f"{drive}.h5", frame_hook=hook)
     log_dir = out / f"{drive.replace('/', '_')}__{goal_drive.replace('/', '_')}_{goal_frame}"
     nav = Navigator(robot, route_map, megaloc, verifier, OdometryModel(), NavConfig(), shadow=True, log_dir=log_dir)
     result = nav.run(goal_image)
@@ -71,6 +98,15 @@ def case(full_map: RouteMap, drive: str, goal_drive: str, goal_s: float, megaloc
         "tracking_p95_m": round(float(np.percentile(np.abs(err), 95)), 2) if len(err) else None,
         "localized_ticks": round(len(err) / max(len(ticks), 1), 3), "inliers": result.inliers,
     }
+    if cones:
+        obstacles = [r for r in rows if r["event"] == "obstacle"]
+        mid, at_goal = placed[0][0], placed[1][0]
+        # Mid-route cone: decided to step around it (in reach, not flagged as the goal's)?
+        row["mid_cone_avoid_at_m"] = next((round(r["distance"], 2) for r in obstacles if abs(r["s_obs"] - mid) < 1.5
+                                           and r["distance"] <= NavConfig().avoid_trigger_m and not r["at_goal"]), None)
+        row["mid_cone_mistaken_for_goal"] = any(abs(r["s_obs"] - mid) < 1.5 and r["at_goal"] for r in obstacles)
+        row["goal_cone_seen_as_goal"] = any(abs(r["s_obs"] - at_goal) < 1.5 and r["at_goal"] for r in obstacles)
+        row["goal_cones_in_photo"] = len(next((r.get("cones", []) for r in rows if r["event"] == "goal"), []))
     print(json.dumps(row), flush=True)
     return row
 
@@ -82,6 +118,8 @@ def main() -> None:
     parser.add_argument("--drives", nargs="+", default=["full/run_1", "full/run_2", "full/run_3", "full/run_4"])
     parser.add_argument("--goals", nargs="+", type=float, default=[15.0, 50.0, 80.0, 110.0])
     parser.add_argument("--cross", action="store_true", help="goal photos from the next drive in the list")
+    parser.add_argument("--cones", action="store_true",
+                        help="draw a cone mid-route (to avoid) and one at the goal, also in the goal photo")
     parser.add_argument("--out", type=Path, default=OUTPUTS_DIR / "eval" / "nav_replay")
     parser.add_argument("--device", default=None)
     args = parser.parse_args()
@@ -91,7 +129,7 @@ def main() -> None:
     for k, drive in enumerate(args.drives):
         goal_drive = args.drives[(k + 1) % len(args.drives)] if args.cross else drive
         for goal_s in args.goals:
-            rows.append(case(full_map, drive, goal_drive, goal_s, megaloc, verifier, args.logs, args.out))
+            rows.append(case(full_map, drive, goal_drive, goal_s, megaloc, verifier, args.logs, args.out, args.cones))
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "results.json").write_text(json.dumps(rows, indent=1))
     ok = [r for r in rows if r["within_3m"]]

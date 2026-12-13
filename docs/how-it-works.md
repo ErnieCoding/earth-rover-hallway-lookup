@@ -146,8 +146,8 @@ frames can follow? Yes, and that is what it does (`rovernav.nav.turning`):
    frames followed by two consecutive new frames whose mean grey difference is < 1.0 (measured: a
    still rover gives ≤ 0.95, driving ≥ 1.3, turning ≥ 1.8). If no motion was seen, wait at least
    2.2 s (command delay + spin-down + oldest frame). The gyro must also have delivered samples from
-   after the rotation ended. The gyro bias is re-measured from that still period. A settle takes
-   ~2–3 s.
+   after the rotation ended (1.6 s after the stop, plus 0.3 s of still samples). The gyro bias is
+   re-measured from that still period. A settle takes ~2–3 s.
 2. **Pulse**: turn in place for a computed time (dead time + angle ÷ turn rate). The first pulse covers
    80% of the corner, so even a 25% error in the turn-rate model cannot overshoot.
 3. **Measure**: after settling, the gyro gives the rotation; vision gives the remaining angle: LightGlue
@@ -191,7 +191,8 @@ until the evidence is current.
 - **Corners**: stop 0.4 m before the corner start, turn with the controller above, re-centre the filter
   on the corner.
 - **Goal behind**: drive to the route end, U-turn, restart at the route start (driving is one-way).
-- **Arrival** (3 m, facing): stop 1 m before the goal's route position; verify the goal photo against
+- **Arrival** (3 m, facing): stop 1 m before the goal's route position, or earlier if the live
+  view's match with the goal photo has clearly peaked and fallen (the goal was there); verify the goal photo against
   the live view (LightGlue inliers); creep forward in 0.5 m steps while the match improves; turn in
   place by the measured heading difference until within 10° of the goal's direction; verify again.
   A goal photographed part-way through a corner gets that fraction of the corner's turn.
@@ -226,81 +227,110 @@ All localized from a uniform prior at the start, tracked with 0.1–0.7 m median
 to four corners. Replays cannot test the turning itself or the final facing turn; the simulator
 covers turning, and the rover covers the rest.
 
-## 7. Traffic cones that were not there during teaching
+## 7. Cones that were not there during teaching
 
-Cones that appear only at test time change the view in two places: the goal photo (if it was taken with
-cones present) and the live frames. The tests use synthetic cones (`rovernav.vision.cones`) drawn into
-held-out frames with the camera's real geometry: a 0.45 or 0.70 m cone standing on the floor 0.6–4 m
-ahead, projected with the fisheye model at the camera's 0.15 m height, with white bands, shading, a
-base, blur and noise.
+The cones expected on the route are about as tall as the rover (~0.2–0.4 m), red, yellow, green or
+blue, usually standing in the middle of the path, sometimes at a goal (and then also in the goal
+photo). They change the view in two places: the goal photo and the live frames. The tests draw
+synthetic cones (`rovernav.vision.cones`) into held-out frames with the camera's real geometry
+(fisheye model, camera 0.15 m above the floor), with or without bands and base, shading, blur and
+noise.
 
-Handling: cones are found by colour (HSV orange) and shape (standing on the floor, narrowing upwards,
-0.25–0.95 m tall for its distance, not cut off by the frame edge). The shape test matters: the route
-has orange doors and an orange wall panel that a colour-only detector flagged in 16% of keyframes;
-with the shape test that drops to 1.7%, while 99.9% of synthetic cone pixels are still found when the
-cone is fully in view. Found cones are filled in from their surroundings before MegaLoc and masked
-out of keypoint matching.
+**Finding them.** Strongly coloured blobs, one colour range at a time, accepted only if shaped like
+a cone standing on the floor: touching the floor below the horizon, narrowing upwards, as tall as a
+0.12–0.8 m object at the distance where it meets the floor, not cut off by the frame edge. The
+floor contact also gives each cone's distance and sideways position (synthetic: ~0.1 m error).
+All synthetic cones 1–4.5 m away were found.
 
-`rovernav.experiments.cone_test` (map has no cones):
+**Ignoring what was always there.** The route has an orange wall panel, orange doors, a blue bin and
+red chairs; some pass the shape test (3.4% of keyframes). Anything coloured that the recorded drives
+saw at the same spot (same colour, position and size, in ≥ 2 keyframes) belongs to the place and is
+ignored (`KnownBlobs`, built once per map and cached next to it as `route_map.cones.json`). Tested
+leaving each drive out: frames with a false cone drop from 113 to 14 of 3283, and frames that would
+have triggered a needless avoidance from 42 to 5 (before the 2-of-3-frame vote).
 
-| Test | No cone | Cone 1–4 m ahead | + handling | Cone 0.6–1.5 m ahead | + handling |
-| --- | --- | --- | --- | --- | --- |
-| live-frame retrieval within 3 m (400 frames) | 99.75% | 99.25% | 99.25% | 99.0% | 99.25% |
-| goal lookup correct (118 goals) | 100% | 98.3% (1.7% wrong) | **100%** | 98.3% (1.7% not found, 0 wrong) | 98.3% (1.7% not found, 0 wrong) |
+**Handling them in recognition.** New cones are filled in from their surroundings before MegaLoc and
+masked out of keypoint matching. With no cone found, the image goes through untouched: the pipeline
+is exactly the one without cones.
 
-So: place recognition is robust to cones by itself (MegaLoc describes the whole scene, a cone is a
-small part of it), but a cone in the goal photo occasionally misled the verification; with handling
-those errors disappear. Handling is on by default (`--no-cone-handling` turns it off). A close cone
-hiding much of the view makes the lookup say "not found" rather than answer wrongly.
+`rovernav.experiments.cone_test` (118 goals, 400 retrieval frames; the map has no cones):
 
-Limits of the test: drawn cones have no real shadows, reflections or perspective lighting. Recording
-a short drive with real cones in place and running `find_goal` on its frames confirms it.
+| Condition | Live-frame retrieval within 3 m | Goal lookup correct | Wrong |
+| --- | --- | --- | --- |
+| no cone | 99.75% | 100% | 0% |
+| no cone, cone handling on | 99.75% | 100% | 0% |
+| cone 1–4 m ahead | 99.5% | 99.2% | 0.8% |
+| cone 1–4 m ahead, handled | 99.5% | **100%** | 0% |
+| cone 0.6–1.5 m ahead | 99.75% | 98.3% | 1.7% |
+| cone 0.6–1.5 m ahead, handled | 99.5% | 97.5% | 1.7% (+0.8% not found) |
 
-## 8. Obstacles
+A very close cone hides the near part of the view; the two wrong answers put the goal 3.1–3.6 m
+too far along the right corridor (not a look-alike corridor). Arrival covers this: on the final
+approach the live view is matched against the goal photo, and once that match has clearly peaked and
+fallen, the rover stops there instead of driving on to the looked-up position.
 
-What is implemented:
+## 8. Obstacles: seeing them and stepping around them
 
-1. **Telemetry and video checks** (`rovernav.nav.safety`), always on: frozen video (> 2 s without a new
-   frame), stall (driving commanded for 2 s but the view static and the wheels still for 1.5 s; wheel
-   speed alone is not trusted because of the 0-rpm dropouts), and a bump (horizontal acceleration above
-   1.2 g; the recordings peak at 1.0 g, most drives below 0.5 g; with ~20% telemetry coverage this is a
-   backup only).
-2. **Camera free-space check** (`rovernav.vision.obstacles`, `--obstacles`): Depth Anything V2
-   (metric indoor, small, ~25M parameters, 55 ms per frame on a laptop RTX 3080) predicts depth. Its
-   metric scale is wrong for a camera 0.15 m above the floor (it was trained on head-height cameras and
-   puts the floor 2.5–6× too far), so the scale is never used:
-   - a **floor reference** (median predicted depth over 200 clear corridor keyframes) says how the
-     empty floor looks to the model;
-   - pixels much nearer than that (< 0.6×), stacked at least as tall as a 12 cm object at their
-     distance, stand up from the floor;
-   - the **distance** comes from geometry: the lowest standing pixel in a column is where the object
-     meets the floor, whose distance follows from the camera height and the fisheye model;
-   - blocked if ≥ 15% of the rover's lane (±0.3 m) is occupied within 1 m, on 2 of the last 3 frames;
-   - walls are expected in the last 2 m before a corner (the rover stops there anyway), so the check is
-     paused there; when blocked, the rover stops and waits up to 30 s for the lane to clear.
+**Seeing them** (`rovernav.nav.navigator.Navigator.perceive`), on every new frame:
 
-`rovernav.experiments.obstacle_test` (per single frame, before the 2-of-3 vote):
+1. cones from the colour detector above, at any range (accurate, cheap: ~4 ms per frame);
+2. anything else standing in the lane within 1 m from the depth check (`rovernav.vision.obstacles`;
+   on by default once the floor reference is fitted): Depth Anything V2 (small, ~55–70 ms per frame on
+   a laptop RTX 3080). Its metric scale is wrong for a camera 0.15 m above the floor, so it is never
+   used directly: a floor reference (median depth over 200 clear corridor keyframes) says how the empty
+   floor looks to the model; pixels much nearer than that, standing at least 12 cm tall, are obstacles,
+   and their distance comes from where they meet the floor (camera geometry). It is a close-range
+   backup only: at longer range it misjudges ~10% of clear frames (patterned floor), within 1 m with
+   ≥ 15% of the lane occupied ~3%.
 
-| Frames | Flagged as blocked |
+An obstacle counts once seen in 2 of the last 3 frames. Things beyond the next corner are ignored (the
+rover turns before reaching them), as are walls in the last 2 m before a corner.
+
+**What the rover does** (`rovernav.nav.avoid`):
+
+- within 2.5 m: slow down;
+- within 1.4 m: stop, settle, measure it again on 3 fresh frames, and step around it:
+  turn out (25–60°, steeper when closer) to the side away from its offset, drive diagonally until
+  shifted past its edge plus the rover's half-width plus 0.2 m, turn back to the route heading
+  (checked against the map keyframe by vision, which also re-anchors the gyro), drive past it, turn in,
+  drive back to the original line (the sideways offset is tracked from distance × sin(heading) of every
+  leg), turn back to the route heading (vision-checked again). Each leg stops if anything comes within
+  0.35 m of the rover's own path; if the obstacle is still in the way while passing, the rover steps
+  15 cm further aside (up to twice);
+- if it cannot get past: turn back to the route heading, wait up to 30 s for the way to clear (a
+  person), try the other side, otherwise stop and report "blocked";
+- **at the goal**: an obstacle standing between 1.5 m before the goal and beyond it (e.g. the cone in
+  the goal photo) is not avoided; the rover stops 0.6 m in front of it and arrives as usual.
+
+`rovernav.experiments.avoid_sim`: 200 side-steps on the simulated rover (measured delays, ±25%
+turn-rate and ±10% speed errors), corridor 1.8–2.6 m wide, a cone 0.2–0.36 m across within 0.25 m of
+the middle, the rover starting up to 0.15 m off-centre. The camera is simulated from each frame's late
+pose (cone distance and sides with noise, walls where the lane meets them).
+
+| Result | |
 | --- | --- |
-| clear corridor (150) | 2.7% (all in the open atrium, where the tiled floor differs from the corridors) |
-| synthetic cone in the lane 0.5–0.9 m ahead (150) | **94.7%**, distance error median 0.09 m |
-| synthetic cone 2–4 m ahead (150, should not stop yet) | 3.3% |
-| facing the wall at a corner start (40) | 25% (paused there in navigation) |
+| passed, back on the line within 0.25 m and 8° | **99.5%** |
+| touched the cone / a wall | 0% / 0% |
+| closest approach to the cone (5th percentile) | 0.11 m |
+| sideways offset afterwards (95th percentile) | 0.15 m |
+| time per side-step (median) | 44 s |
 
-Other options, and when they are worth it:
+**End to end** (`rovernav.experiments.nav_replay --cones`): recorded drives replayed through the whole
+navigator with a blue cone drawn into the frames 12 m before the goal and a red one 1.5 m beyond the
+goal (also drawn into the goal photo). Both runs: the goal was found (the photo's cone detected and
+masked), the mid-route cone was flagged for avoidance when it came within reach and never mistaken
+for the goal's, the goal's cone was recognised as standing at the goal, and the stop was within 3 m
+(−1.31 m, +0.53 m). A replay cannot carry out the side-step itself (the recording drives); the
+simulator covers that.
+
+Other ways to see obstacles, and when they are worth it:
 
 | Approach | Strengths | Weaknesses |
 | --- | --- | --- |
-| Larger or newer metric depth (Depth Anything 3, Depth Pro, UniDepthV2, Metric3D v2, MoGe-2) | sharper edges, some handle unusual camera heights and fisheye better | 5–20× slower; still monocular; worth benchmarking on the 4090 with the same test |
-| Floor segmentation (SegFormer/Mask2Former "floor" class, or a small model trained on these hallways) | free space directly, fast | trained on other floors; reflections on shiny floors |
-| Open-vocabulary detection (YOLO-World, Grounding DINO, OWLv2) + SAM 2 | finds named things ("cone", "person", "box") | misses unnamed obstacles; no distance by itself (use the floor-contact geometry above) |
-| Map difference: compare the live view with the keyframe at the same place | flags anything new, class-agnostic, uses the map that already exists | needs good alignment; lighting changes cause false alarms |
-| A small time-of-flight or ultrasonic sensor | measures distance directly, no learning | needs hardware on the rover |
-
-Planning around obstacles (instead of stopping) is not implemented: the rover has no lateral position
-estimate, only heading. A simple extension is to steer toward the clearer side of the lane while
-holding the route heading.
+| Larger or newer metric depth (Depth Anything 3, Depth Pro, UniDepthV2, Metric3D v2, MoGe-2) | sharper edges; some handle unusual camera heights | 5–20× slower; still monocular; worth benchmarking on the 4090 with obstacle_test |
+| Floor segmentation (SegFormer/Mask2Former "floor", or a small model trained on these hallways) | free space directly, fast | trained on other floors; reflections on shiny floors |
+| Open-vocabulary detection (YOLO-World, Grounding DINO, OWLv2) + SAM 2 | finds named things ("cone", "person", "box") | misses unnamed obstacles; distance from the floor-contact geometry above |
+| Map difference: the live view vs the keyframe at the same place | anything new, class-agnostic, uses the existing map | needs good alignment; lighting changes cause false alarms |
 
 ## 9. Code map
 
@@ -311,10 +341,10 @@ holding the route heading.
 | `rovernav.data.odometry` | wheel/command distance, gyro heading, corners, wheel-scale calibration |
 | `rovernav.mapping.align` / `build` / `route_map` | multi-drive alignment, keyframes, the map file |
 | `rovernav.vision.megaloc` / `verify` | global descriptors; keypoints, matching, geometric verification, heading |
-| `rovernav.vision.cones` / `obstacles` | cone drawing/detection/removal; depth-based free space |
+| `rovernav.vision.cones` / `obstacles` | cone drawing, detection, position, removal, known blobs; depth-based free space |
 | `rovernav.localize.goal` / `find_goal` | goal lookup and its CLI |
 | `rovernav.localize.route_filter` | position along the route |
 | `rovernav.nav.robot` / `sim` / `replay_robot` | the rover, a delay-matched simulator, a recorded drive played back |
-| `rovernav.nav.turning` / `odometer` / `safety` / `navigator` / `run` | driving |
-| `rovernav.tools.calibrate` / `record` / `keyboard` | rover calibration, recording, keyboard driving |
+| `rovernav.nav.turning` / `avoid` / `odometer` / `safety` / `navigator` / `run` | driving |
+| `rovernav.tools.calibrate` / `record` / `keyboard` / `capture` | rover calibration, recording, keyboard driving, saving one frame |
 | `rovernav.lookup` | earlier frame-to-frame lookup across recordings, with its figures |

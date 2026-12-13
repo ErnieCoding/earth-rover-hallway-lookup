@@ -43,9 +43,11 @@ FLOOR_REFERENCE = OUTPUTS_DIR / "maps" / "floor_depth.npy"
 
 @dataclass
 class ObstacleResult:
-    blocked: bool
-    nearest_m: float  # where the nearest thing in the lane meets the floor (inf if none)
+    blocked: bool  # something occupies the lane within check_m
+    nearest_m: float  # where the nearest thing in the lane (within look_m) meets the floor; inf if none
     lane_fraction: float  # share of lane columns with something standing within check_m
+    left_m: float = float("nan")  # lateral extent of that nearest thing (metres, right positive)
+    right_m: float = float("nan")
     depth: np.ndarray | None = None
     standing: np.ndarray | None = None
 
@@ -65,8 +67,8 @@ def floor_geometry(width: int, height: int, focal: float = FOCAL_PX, horizon_fra
 
 class FreeSpace:
     def __init__(self, device: str | None = None, model: str = MODEL, floor_reference: str | Path | None = FLOOR_REFERENCE,
-                 check_m: float = 1.0, lane_half_width_m: float = 0.3, closer: float = 0.6, min_stack: int = 6,
-                 min_height_m: float = 0.12, min_fraction: float = 0.15, width: int = 512) -> None:
+                 check_m: float = 1.0, look_m: float = 2.5, lane_half_width_m: float = 0.3, closer: float = 0.6,
+                 min_stack: int = 6, min_height_m: float = 0.12, min_fraction: float = 0.15, width: int = 512) -> None:
         import torch
         from transformers import AutoImageProcessor, AutoModelForDepthEstimation
 
@@ -74,7 +76,7 @@ class FreeSpace:
         self.device = pick_device(device)
         self.processor = AutoImageProcessor.from_pretrained(model)
         self.model = AutoModelForDepthEstimation.from_pretrained(model).eval().to(self.device)
-        self.check_m, self.lane, self.closer = check_m, lane_half_width_m, closer
+        self.check_m, self.look_m, self.lane, self.closer = check_m, look_m, lane_half_width_m, closer
         self.min_stack, self.min_fraction, self.width = min_stack, min_fraction, width
         self.min_height = min_height_m
         self.floor = np.load(floor_reference) if floor_reference and Path(floor_reference).exists() else None
@@ -122,7 +124,7 @@ class FreeSpace:
         with np.errstate(divide="ignore", invalid="ignore"):
             needed = np.ceil(focal * (np.arctan(CAMERA_HEIGHT_M / cz)
                                       - np.arctan((CAMERA_HEIGHT_M - self.min_height) / cz)))
-        for c in np.flatnonzero(has & (cz <= self.check_m)):
+        for c in np.flatnonzero(has & (cz <= self.look_m)):
             top = max(int(contact[c] - needed[c]) + 1, 0)
             if standing[top: contact[c] + 1, c].mean() < 0.7:
                 has[c] = False
@@ -130,10 +132,26 @@ class FreeSpace:
         # Lane columns: their floor point at check_m distance is within the lane
         lane_row = np.argmin(np.abs(np.where(below, z, np.inf) - self.check_m), axis=0)
         in_lane = np.abs(x[lane_row, cols]) <= self.lane
-        hit = in_lane & (cz <= self.check_m) & (np.abs(cx) <= self.lane + 0.1)
-        fraction = float(hit.sum()) / max(int(in_lane.sum()), 1)
-        nearest = float(np.percentile(cz[hit], 20)) if hit.sum() >= 3 else float("inf")
-        return ObstacleResult(fraction >= self.min_fraction, nearest, fraction,
+        hit = has & (np.abs(cx) <= self.lane) & (cz <= self.look_m)
+        fraction = float((hit & (cz <= self.check_m)).sum()) / max(int(in_lane.sum()), 1)
+        nearest, left, right = float("inf"), float("nan"), float("nan")
+        if hit.sum() >= 3:
+            nearest = float(np.percentile(cz[hit], 20))
+            # Its full width: neighbouring columns that meet the floor at about the same distance
+            related = has & (np.abs(cz - nearest) <= 0.35)
+            run = np.zeros(w, bool)
+            for c in np.flatnonzero(hit & related):
+                if run[c]:
+                    continue
+                a = b = c
+                while a > 0 and related[a - 1]:
+                    a -= 1
+                while b < w - 1 and related[b + 1]:
+                    b += 1
+                run[a:b + 1] = True
+            if run.any():
+                left, right = float(cx[run].min()), float(cx[run].max())
+        return ObstacleResult(fraction >= self.min_fraction, nearest, fraction, left, right,
                               depth if keep_depth else None, standing if keep_depth else None)
 
 

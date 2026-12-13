@@ -8,6 +8,7 @@ be compared with the drive's own route positions afterwards.
 
 from __future__ import annotations
 
+import cv2
 import numpy as np
 
 from ..data.runs import Run
@@ -17,8 +18,10 @@ SENSORS = ("gyros", "accels", "rpms")
 
 
 class ReplayRobot(Robot):
-    def __init__(self, path, start_s: float = 0.0, frame_lag_s: float = 0.0) -> None:
+    def __init__(self, path, start_s: float = 0.0, frame_lag_s: float = 0.0, frame_hook=None) -> None:
+        """frame_hook(image, index) -> image lets a test alter the recorded frames (e.g. draw cones)."""
         self.run = Run(path)
+        self.frame_hook = frame_hook
         self.times = self.run.front_times
         self.t = float(self.times[0] + start_s)
         self.end = float(self.times[-1])
@@ -36,7 +39,11 @@ class ReplayRobot(Robot):
             return None
         if i != self.index:
             self.index = i
-            self.current = Frame(self.run.front_jpeg(i), self.run.front(i), float(self.times[i]), {"index": i})
+            jpeg, image = self.run.front_jpeg(i), self.run.front(i)
+            if self.frame_hook is not None:
+                image = self.frame_hook(image, i)
+                jpeg = cv2.imencode(".jpg", image)[1].tobytes()
+            self.current = Frame(jpeg, image, float(self.times[i]), {"index": i})
         return self.current
 
     def rear_frame(self) -> Frame | None:

@@ -43,10 +43,10 @@ def test_safety_flags_frozen_video_and_stall():
 
 
 def test_obstacle_needs_two_of_three_frames():
-    s = SafetyMonitor()
-    s.note_frame(0.0, {"repeat": False, "motion": 2.0})
-    s.note_obstacle(True, 0.6)
-    assert s.check(0.1) == "ok"
-    s.note_obstacle(False)
-    s.note_obstacle(True, 0.5)
-    assert s.check(0.2) == "obstacle"
+    from rovernav.nav.avoid import Obstacle, ObstacleVotes
+
+    votes = ObstacleVotes()
+    ob = Obstacle(1.0, -0.1, 0.1)
+    assert votes.add(ob) is None
+    assert votes.add(None) is None
+    assert votes.add(ob) is ob

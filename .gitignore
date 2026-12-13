@@ -29,3 +29,6 @@ Thumbs.db
 # SDK server screenshots
 sdk_server/screenshots/*
 !sdk_server/screenshots/.keep
+
+# Frames saved by rovernav.tools.capture
+captures/

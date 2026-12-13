@@ -12,7 +12,9 @@ the geometry below assumes it):
 3. **Look up.** A goal photo is matched to the map: place retrieval, keypoint verification, and checks
    against look-alike corridors.
 4. **Repeat.** The rover localizes itself on the route, drives forward along it, stops and turns at the
-   corners, and stops at the goal once the live view verifies against the goal photo.
+   corners, steps around cones and other obstacles in its path, and stops at the goal once the live
+   view verifies against the goal photo (an obstacle standing at the goal is not avoided: the rover
+   stops in front of it and arrives as usual).
 
 Everything runs on one laptop with a GPU (tested on an RTX 3080 Laptop and an RTX 4090), on Windows,
 macOS and Linux. Recorded drives: [Ernie-Coding/earthrover-data](https://huggingface.co/datasets/Ernie-Coding/earthrover-data).
@@ -29,7 +31,8 @@ leaves out the drive it is tested on (and, for cross-drive tests, the goal photo
 | Localization, unknown start | 60 replays starting at 0/25/50/75% of a drive | **60/60** localized, median 0.2 s; 99.4% within 3 m afterwards |
 | Navigation (shadow) | whole navigator on held-out drives, goal photos from another drive | **10/10** stops within 3 m (mean error −0.37 m, worst −2.18 m) |
 | Corner turns | 500 simulated turns per strategy with measured delays, ±25% turn-rate error | **94%** within 6°, 100% within 10° (best alternative: 25% / 42%) |
-| Traffic cones | goal photos with synthetic cones (the map has none) | **100%** correct with cone masking (98.3% without) |
+| Cones | goal photos with synthetic rover-height cones, red/yellow/green/blue (the map has none) | **100%** correct with cone handling for cones 1–4 m away (99.2% without); no change when there are no cones |
+| Obstacle avoidance | 200 simulated side-steps around a cone in a 1.8–2.6 m corridor, measured delays | **99.5%** back on the route line, never touching the cone or a wall; ~45 s each |
 
 \* Both wrong answers are in one drive whose wheel telemetry dropped out, which shifts that drive's own
 ground truth by 2.3 m near the end; the answers agree with the other drives.
@@ -137,8 +140,27 @@ python -m rovernav.nav.run --goal goal.jpg --dry-run
 python -m rovernav.nav.run --goal goal.jpg
 ```
 
-Add `--obstacles` to stop for anything standing in the rover's lane (needs the `obstacles` extra).
 Each run logs every tick and decision to `outputs/nav/<time>/log.jsonl`.
+
+Obstacles: cones (red, yellow, green, blue or orange) are found by colour and shape on every frame;
+anything else standing in the lane within 1 m is found by a depth model, which needs a one-off floor
+reference fitted from the map (and the `obstacles` extra):
+
+```bash
+python -m rovernav.vision.obstacles --fit
+```
+
+Without it the navigator says so and uses the colour detector only. `--no-depth-obstacles` and
+`--no-cone-handling` switch the two off.
+
+**Capturing frames** (goal photos, test shots): stand still ~1.5 s first, since the video is ~1 s late.
+
+```bash
+python -m rovernav.tools.capture --out goals/goal_1.jpg
+```
+
+`--camera rear` for the rear camera; in Python, `rovernav.tools.capture.capture_frame("front", "x.jpg")`
+returns the saved path.
 
 ## Evaluations
 
@@ -152,6 +174,8 @@ All write JSON to `outputs/eval/`. The GPU-heavy ones take minutes on an RTX 409
 | `python -m rovernav.experiments.turn_strategies` | corner-turn strategies on the delay-matched simulator |
 | `python -m rovernav.experiments.cone_test` | goal lookup and retrieval with synthetic cones |
 | `python -m rovernav.experiments.obstacle_test` | the depth-based free-space check |
+| `python -m rovernav.experiments.avoid_sim` | stepping around a cone on the delay-matched simulator |
+| `python -m rovernav.experiments.nav_replay --cross --cones` | the navigator on recorded drives with a cone mid-route and one at the goal |
 | `python -m pytest` | unit tests (CPU only, no data or models needed) |
 
 ## Project layout
@@ -162,12 +186,12 @@ rovernav/
   vision/       MegaLoc descriptors, ALIKED/LightGlue verification, cones, obstacle depth check
   mapping/      route map format, multi-drive alignment, map building
   localize/     goal lookup (+ look-alike checks), route filter (histogram over route position)
-  nav/          robot interface (rover / simulator / replay), turning, safety, odometer, navigator
-  tools/        keyboard driving + recording, rover calibration
+  nav/          robot interface (rover / simulator / replay), turning, obstacle avoidance, safety,
+                odometer, navigator
+  tools/        keyboard driving + recording, frame capture, rover calibration
   experiments/  the evaluations above
   lookup/       frame-to-frame lookup across recordings and its figures (earlier version)
 sdk_server/     local HTTP bridge to the rover (frames, telemetry, /control)
-examples/       camera_snapshot.py: save frames and print telemetry
 tests/          unit tests
 ```
 
@@ -184,7 +208,12 @@ One HDF5 file per drive (`rovernav.tools.record`): `front_frames` and `rear_fram
   route, turning around at its end and starting again.
 - Odometry comes from commands and wheel speed; there is no lateral position, only heading control.
   The corridor keeps the rover on the route, the map keyframes keep its heading.
-- The obstacle check stops the rover; it does not plan around obstacles.
+- Obstacles are passed with a measured side-step (stop, look, turn out, pass, turn back); the rover
+  cannot see walls well with one camera, so very narrow gaps beside an obstacle may make it give up
+  and wait (it waits up to 30 s for the way to clear, then reports "blocked").
+- Cones are recognised by colour and shape. Coloured things the recorded drives already saw at the
+  same spot (a blue bin, an orange door) are ignored; a cone of the same colour placed exactly there
+  can be missed by the colour detector (the depth check still sees it within 1 m).
 - The video arrives 0.6–1.3 s late, so the rover stops at corners and at the goal to look before it
   turns or confirms. A corner takes ~10 s.
 - Right-turn wheel speed signs were never recorded; `calibrate rpm-signs` answers that.

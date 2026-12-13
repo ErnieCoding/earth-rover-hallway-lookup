@@ -2,7 +2,9 @@
 
     python -m rovernav.experiments.cone_test --spacing 8
 
-Synthetic cones (rovernav.vision.cones) are drawn into held-out frames; the map stays cone-free.
+Synthetic cones (rovernav.vision.cones: about rover height, red/yellow/green/blue) are drawn into
+held-out frames; the map stays cone-free. "clean+handled" runs the cone handling on frames without
+cones: it should change nothing (it shows what the handling costs when there are no cones).
 Two tests, each with and without cone handling (detect -> inpaint for MegaLoc, mask for LightGlue):
 
 retrieval   MegaLoc alone, as the route filter uses it on live frames: is the most similar keyframe
@@ -58,7 +60,7 @@ def retrieval_test(route_map: RouteMap, megaloc, kinds, n: int = 400, seed: int 
     front = route_map.front_f32()
     out = {}
     for kind in [None, *kinds]:
-        for handle in ([False] if kind is None else [False, True]):
+        for handle in [False, True]:
             local = np.random.default_rng(seed + 1)
             errors, detected = [], 0
             batch, idx = [], []
@@ -77,7 +79,7 @@ def retrieval_test(route_map: RouteMap, megaloc, kinds, n: int = 400, seed: int 
                 sims = np.where(nodes["run"] != nodes["run"][i], front @ d, -1.0)
                 errors.append(abs(float(nodes["s"][int(np.argmax(sims))] - nodes["s"][i])))
             e = np.array(errors)
-            name = "clean" if kind is None else f"{kind}{'+handled' if handle else ''}"
+            name = f"{kind or 'clean'}{'+handled' if handle else ''}"
             out[name] = {"within_3m": round(float(np.mean(e <= 3)), 4), "median_err_m": round(float(np.median(e)), 2),
                          "detected": round(detected / len(idx), 3) if handle else None}
             print("retrieval", name, out[name], flush=True)
@@ -97,8 +99,8 @@ def main() -> None:
     megaloc, verifier = MegaLoc(args.device), Verifier(device=args.device)
     results = {"retrieval": retrieval_test(route_map, megaloc, args.kinds, args.retrieval_frames), "goal": {}}
     for kind in [None, *args.kinds]:
-        for handle in ([False] if kind is None else [False, True]):
-            name = "clean" if kind is None else f"{kind}{'+handled' if handle else ''}"
+        for handle in [False, True]:
+            name = f"{kind or 'clean'}{'+handled' if handle else ''}"
             _, summary = evaluate(route_map, megaloc, verifier, args.spacing, 3.0, GoalConfig(),
                                   transform=make_transform(kind, handle))
             results["goal"][name] = summary

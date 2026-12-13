@@ -8,13 +8,12 @@ stalled        driving was commanded for a while, but the view has not changed a
 bump           a horizontal acceleration spike larger than anything in the recordings (max 1.0 g, most
                drives below 0.5 g). Telemetry covers only ~20% of the time, so a bump can be missed;
                this is a backup, not the main obstacle signal.
-obstacle       the camera-based check (rovernav.vision.obstacles) flags the lane ahead on 2 of the last 3
-               new frames (single frames are wrong ~3% of the time on clear floor, real obstacles persist).
+Obstacles seen by the camera (cones, anything standing in the lane) are handled by the navigator,
+which steps around them (rovernav.nav.avoid).
 """
 
 from __future__ import annotations
 
-from collections import deque
 from dataclasses import dataclass
 
 import numpy as np
@@ -29,13 +28,11 @@ class SafetyConfig:
     stall_window_s: float = 1.5  # ... and the view static / wheels still for this long
     stall_rpm: float = 15.0  # forward driving is ~114 rpm
     bump_g: float = 1.2
-    obstacle_votes: int = 2  # of the last 3 checked frames
 
 
 class SafetyMonitor:
-    def __init__(self, cfg: SafetyConfig | None = None, obstacle_check=None) -> None:
+    def __init__(self, cfg: SafetyConfig | None = None) -> None:
         self.cfg = cfg or SafetyConfig()
-        self.obstacle_check = obstacle_check
         self.last_new_frame: float | None = None
         self.driving_since: float | None = None
         self.last_moving_view: float | None = None
@@ -43,8 +40,6 @@ class SafetyMonitor:
         self.accel_reference: np.ndarray | None = None
         self.bump_at: float | None = None
         self.newest = {"rpms": -np.inf, "accels": -np.inf}  # /data repeats the last message; skip seen rows
-        self.obstacle_hits: deque = deque(maxlen=3)
-        self.obstacle_m = float("inf")
 
     def note_command(self, now: float, linear: float) -> None:
         if linear > 0.05:
@@ -85,17 +80,6 @@ class SafetyMonitor:
             if horizontal.max() > self.cfg.bump_g:
                 self.bump_at = now
 
-    def note_obstacle(self, blocked: bool, nearest_m: float = float("inf")) -> None:
-        """Result of the camera obstacle check on a new frame."""
-        self.obstacle_hits.append(bool(blocked))
-        self.obstacle_m = nearest_m if blocked else self.obstacle_m
-
-    def check_frame(self, frame) -> None:
-        """Run the obstacle check (if any) on a new frame while driving."""
-        if self.obstacle_check is not None and frame is not None and self.driving_since is not None:
-            result = self.obstacle_check(frame.image)
-            self.note_obstacle(result.blocked, result.nearest_m)
-
     def check(self, now: float) -> str:
         cfg = self.cfg
         if self.last_new_frame is not None and now - self.last_new_frame > cfg.frozen_s:
@@ -107,6 +91,4 @@ class SafetyMonitor:
             wheels_still = self.last_moving_wheels is not None and now - self.last_moving_wheels > cfg.stall_window_s
             if view_static and wheels_still:
                 return "stalled"
-        if sum(self.obstacle_hits) >= self.cfg.obstacle_votes:
-            return "obstacle"
         return "ok"

@@ -32,6 +32,7 @@ class SimConfig:
     dead_time: float = 0.3
     spin_up_tau: float = 0.15
     speed_per_linear: float = 1.28  # m/s per unit linear command (measured 0.64 m/s at 0.5)
+    speed_error: float = 0.0  # +-fraction applied to the true speed
     gyro_bias: float = -0.9
     gyro_noise: float = 0.5
     telemetry_period: float = 0.5
@@ -62,6 +63,7 @@ class SimRobot(Robot):
         self.gyro = GyroIntegrator()
         self.rate_scale = 1.0 + self.cfg.rate_error
         self.last_frame: Frame | None = None
+        self.trace: list | None = None  # set to [] to record the true pose every step
 
     # --- simulation -------------------------------------------------------------------------
     def _step(self, until: float) -> None:
@@ -70,13 +72,17 @@ class SimRobot(Robot):
             while self.pending and self.pending[0][0] <= self.t:
                 _, lin, ang = self.pending.popleft()
                 if (lin, ang) != self.active:
-                    self.active, self.active_since = (lin, ang), self.t
+                    # The motors' dead time applies when starting from standstill, not to every
+                    # small change of a running command (steering corrections)
+                    if self.active == (0.0, 0.0) or np.sign(ang) != np.sign(self.active[1]) and lin == 0.0:
+                        self.active_since = self.t
+                    self.active = (lin, ang)
             lin, ang = self.active
             running = self.t - self.active_since >= cfg.dead_time
             target_rate = ang * cfg.true_deg_per_s_per_angular * self.rate_scale if running else 0.0
             self.yaw_rate += (target_rate - self.yaw_rate) * min(1.0, cfg.dt / cfg.spin_up_tau)
             self.yaw += self.yaw_rate * cfg.dt
-            target_speed = lin * cfg.speed_per_linear if running else 0.0
+            target_speed = lin * cfg.speed_per_linear * (1 + cfg.speed_error) if running else 0.0
             self.speed += (target_speed - self.speed) * min(1.0, cfg.dt / cfg.spin_up_tau)
             speed = self.speed
             self.x += speed * np.cos(np.radians(self.yaw)) * cfg.dt
@@ -86,8 +92,10 @@ class SimRobot(Robot):
             self.rpm_buffer.append([left, right, left, right, self.t])
             if self.t >= self.next_capture:
                 age = self.rng.uniform(*cfg.frame_age)
-                self.captured.append((self.t, self.t + age, self.yaw, self.x))
+                self.captured.append((self.t, self.t + age, self.yaw, self.x, self.y))
                 self.next_capture += 0.1
+            if self.trace is not None:
+                self.trace.append((self.t, self.x, self.y, self.yaw))
             self.gyro_buffer.append([0.0, 0.0, self.yaw_rate + cfg.gyro_bias + self.rng.normal(0, cfg.gyro_noise), self.t])
             if self.t >= self.next_telemetry:
                 # One message: the last 0.1 s of samples, delivered after the telemetry delay
@@ -113,7 +121,7 @@ class SimRobot(Robot):
         arrived = [c for c in self.captured if c[1] <= self.t]
         if not arrived:
             return self.last_frame
-        capture_t, _, yaw, x = arrived[-1]
+        capture_t, _, yaw, x, y = arrived[-1]
         while self.captured and self.captured[0][1] <= self.t:
             self.captured.popleft()
         frozen = self.cfg.freeze is not None and self.cfg.freeze[0] <= self.t <= self.cfg.freeze[1]
@@ -121,7 +129,7 @@ class SimRobot(Robot):
             return self.last_frame
         image = self.render(yaw, x)
         ok, jpeg = cv2.imencode(".jpg", image)
-        self.last_frame = Frame(jpeg.tobytes(), image, self.t, {"yaw": yaw, "x": x, "captured": capture_t})
+        self.last_frame = Frame(jpeg.tobytes(), image, self.t, {"yaw": yaw, "x": x, "y": y, "captured": capture_t})
         return self.last_frame
 
     def rear_frame(self) -> Frame | None:
