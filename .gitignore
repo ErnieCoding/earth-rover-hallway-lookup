@@ -1,0 +1,31 @@
+# Secrets
+.env
+
+# Data and results (download data with: python -m rovernav.data.download)
+logs
+logs/
+outputs/
+snapshots/
+*.h5
+*.partial.h5
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.venv/
+venv/
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# SDK server screenshots
+sdk_server/screenshots/*
+!sdk_server/screenshots/.keep

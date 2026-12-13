@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "earth-rover-hallway-lookup"
+version = "0.2.0"
+description = "Visual teach-and-repeat for an EarthRover Mini: find where a photo was taken along a recorded hallway route and drive there."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "opencv-python-headless>=4.9",
+    "h5py>=3.9",
+    "requests>=2.31",
+    "python-dotenv>=1.0",
+    "huggingface_hub>=0.23",
+    "matplotlib>=3.7",
+]
+
+[project.optional-dependencies]
+# Place recognition and keypoint matching (MegaLoc + ALIKED/LightGlue). Install PyTorch first for
+# your platform (https://pytorch.org) to get GPU support.
+vision = [
+    "torch>=2.1",
+    "kornia>=0.7",
+    "safetensors>=0.4",
+    "lightglue @ git+https://github.com/cvg/LightGlue.git",
+]
+# Camera-based obstacle check (Depth Anything V2 metric depth)
+obstacles = ["transformers>=4.45"]
+# The local bridge to the rover (python -m sdk_server); run `playwright install webkit` once after
+sdk = [
+    "fastapi>=0.111",
+    "hypercorn>=0.17",
+    "pydantic>=2.7",
+    "playwright>=1.45",
+    "aiohttp>=3.9",
+]
+# Keyboard driving / recording
+keyboard = ["pynput>=1.7", "windows-curses>=2.3; sys_platform == 'win32'"]
+dev = ["pytest>=8"]
+all = ["earth-rover-hallway-lookup[vision,obstacles,sdk,keyboard,dev]"]
+
+[tool.setuptools.packages.find]
+include = ["rovernav*", "sdk_server*"]
+
+[tool.setuptools.package-data]
+sdk_server = ["index.html", "static/*", "static/**/*"]
+"rovernav.lookup" = ["labels.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

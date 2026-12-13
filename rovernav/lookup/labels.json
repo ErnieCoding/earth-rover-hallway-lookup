@@ -1,0 +1,28 @@
+{
+  "target": "logs/short/run_1.h5:289",
+  "note": "Frame in each run that best shows the target view (corridor entrance after turn 1, doorway centred, both jambs visible). Labelled by eye by one person from contact sheets on 2026-10-30; treat as +/-1 s accurate. short/run_1 is the target's own run: only its frames more than 10 s from the target are used, to calibrate thresholds.",
+  "positives": {
+    "full/run_1": 602,
+    "full/run_2": 500,
+    "full/run_3": 510,
+    "full/run_4": 537,
+    "short/run_2": 308,
+    "short/run_3": 312,
+    "short/run_4": 186,
+    "short/run_5": 191,
+    "short/run_6": 225,
+    "short/run_8": 98,
+    "short/run_9": 290,
+    "short/run_10": 255,
+    "short/run_11": 312,
+    "short/run_12": 315
+  },
+  "same_place_other_viewpoint": {
+    "stationary/mae_door": "rover parked facing the same MAE doorway head-on, closer than the target view; every frame shows the target place",
+    "stationary/mae_door_2": "same as mae_door, a second clip"
+  },
+  "negatives": {
+    "short/run_7-FAILED": "front video freezes at ~13 s for 51 s (83% of frames are byte-identical repeats); the corner is never seen"
+  },
+  "calibration": "short/run_1"
+}

@@ -1,0 +1,3 @@
+# Everything, for a one-line install (pip install -r requirements.txt).
+# For a GPU, install PyTorch for your platform first: https://pytorch.org/get-started/locally/
+-e .[all]
