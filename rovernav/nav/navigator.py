@@ -53,7 +53,10 @@ from .turning import TurnConfig, TurnController, TurnModel
 @dataclass
 class NavConfig:
     cruise: float = 0.4  # linear command (0.5 = 0.64 m/s on the recorded drives)
-    approach: float = 0.25  # near corners and the goal
+    approach: float = 0.25  # near the goal and obstacles
+    # Approaching a corner. 0.25 barely moves the rover (motor dead zone) while odometry counts full
+    # speed, so it used to turn the corner ~1-2 m early and hit the inside wall (2026-12-13).
+    corner_approach: float = 0.4
     creep: float = 0.2  # while not localized
     tick_s: float = 0.1
     frame_lag_s: float = FRAME_LAG_S
@@ -178,7 +181,8 @@ class Navigator:
                  goal_cfg: GoalConfig | None = None, turn_cfg: TurnConfig | None = None,
                  safety_cfg: SafetyConfig | None = None, obstacle_check=None, shadow: bool = False,
                  log_dir: str | Path | None = None, use_rear: bool = True, handle_cones: bool = True,
-                 known_blobs: KnownBlobs | None = None, avoid_cfg: AvoidConfig | None = None) -> None:
+                 known_blobs: KnownBlobs | None = None, avoid_cfg: AvoidConfig | None = None,
+                 save_frames: bool = False) -> None:
         self.robot = robot
         self.map = route_map
         self.cfg = cfg or NavConfig()
@@ -197,6 +201,12 @@ class Navigator:
         self.avoid_cfg = avoid_cfg or AvoidConfig()
         self.votes = ObstacleVotes()
         self.goal_cones: list = []
+        self.turned: set = set()  # corners turned so far
+        self.save_frames = save_frames and log_dir is not None
+        self.frame_count = 0
+        self.last_saved = None
+        if self.save_frames:
+            self._record_frames()
         self.shadow = shadow
         self.use_rear = use_rear and route_map.rear is not None
         self.check = LiveFrameCheck()
@@ -212,6 +222,31 @@ class Navigator:
         self.started = time.time()
 
     # --- plumbing ----------------------------------------------------------------------------
+    def _record_frames(self) -> None:
+        """Save every new camera frame the navigator reads, wherever it reads it (driving, corner
+        turns, side-steps), half size, as frames/<n>.jpg, with a 'frame' log line (time, gyro heading,
+        odometry, command). Recording only: nothing here changes how the rover drives."""
+        robot, read = self.robot, self.robot.frame
+
+        def frame():
+            f = read()
+            if f is not None and f is not self.last_saved and self.log_file is not None:
+                self.last_saved = f
+                if getattr(self, "_last_jpeg", None) != f.jpeg:  # a frozen stream repeats frames: save once
+                    self._last_jpeg = f.jpeg
+                    f.number = self.frame_count
+                    self.frame_count += 1
+                    small = cv2.resize(f.image, (f.image.shape[1] // 2, f.image.shape[0] // 2),
+                                       interpolation=cv2.INTER_AREA)
+                    cv2.imwrite(str(self.log_dir / "frames" / f"{f.number:06d}.jpg"), small,
+                                [cv2.IMWRITE_JPEG_QUALITY, 80])
+                    self.log("frame", n=f.number, received=round(f.received, 3), yaw=round(robot.gyro.yaw, 1),
+                             odo=round(self.odometer.distance, 3), cmd=self.command_now)
+            return f
+
+        robot.frame = frame
+
+
     def log(self, event: str, **data) -> None:
         if self.log_file is None:
             return
@@ -298,16 +333,17 @@ class Navigator:
         corner are ignored (the rover turns before reaching them), as are walls in the last metres
         before a corner (expected there)."""
         s = getattr(frame, "s_capture", float("nan"))
-        upcoming = self.map.next_turn(s - 1.0) if np.isfinite(s) else None
+        upcoming = next((t for t in self.map.turns if t["id"] not in self.turned and pivot_s(t) >= s - 0.3),
+                        None) if np.isfinite(s) else None
         depth = None
-        if self.obstacle_check is not None and (upcoming is None or s < upcoming["s_start"] - self.cfg.corner_slow_m / 2):
+        if self.obstacle_check is not None and (upcoming is None or s < pivot_s(upcoming) - self.cfg.corner_slow_m / 2):
             depth = self.obstacle_check(frame.image)
             # The depth check is a close-range backup (cones come from the colour detector at any
             # range): it only counts when a real share of the lane is occupied within 1 m. At longer
             # range it misjudges ~10% of clear frames (patterned floors), at this setting ~3%.
             depth = depth if depth.blocked else None
         ob = lane_obstacle(getattr(frame, "cones", []), depth, self.avoid_cfg.lane_m)
-        if ob is not None and upcoming is not None and np.isfinite(s) and s + ob.distance > upcoming["s_start"] + 0.3:
+        if ob is not None and upcoming is not None and np.isfinite(s) and s + ob.distance > pivot_s(upcoming) + 0.3:
             return None
         return ob
 
@@ -399,7 +435,8 @@ class Navigator:
         """Stop and turn a corner (or `fraction` of it, for a goal photographed mid-corner)."""
         robot = self.robot
         target = turn["angle_deg"] * fraction
-        self.log("corner_start", turn=turn["id"], target=target, s=self.position_now())
+        self.turned.add(turn["id"])
+        self.log("corner_start", turn=turn["id"], target=target, s=self.position_now(), pivot=round(pivot_s(turn), 2))
         if self.shadow:
             return
         self.stop()
@@ -508,25 +545,28 @@ class Navigator:
                 self.log("tick", s=s, frame_s=self.estimate["s"], spread=self.estimate["spread_m"],
                          conf=self.estimate["confidence"], localized=self.estimate["localized"],
                          low_info=frame.low_info, motion=frame.info["motion"], cmd=self.command_now,
-                         truth=frame.truth or None)
+                         yaw=round(robot.gyro.yaw, 1), odo=round(self.odometer.distance, 3),
+                         n=getattr(frame, "number", None), truth=frame.truth or None)
             turn = None
             if np.isfinite(s):
-                turn = self.map.next_turn(s - 1.0, until=target_s)
-                if turn is not None and turn["id"] in done_turns:
-                    turn = self.map.next_turn(turn["s_start"] + 0.01, until=target_s)
-                if turn is not None and s >= turn["s_start"] - cfg.corner_stop_lead_m:
+                # The next corner whose pivot point is still ahead (not one already turned or behind)
+                turn = next((t for t in self.map.turns if t["id"] not in done_turns and pivot_s(t) >= s - 1.0
+                             and t["s_start"] < target_s), None)
+                if turn is not None and s >= pivot_s(turn) - cfg.corner_stop_lead_m:
                     self.corner(turn)
                     done_turns.add(turn["id"])
                     continue
                 if s >= stop_at:
                     self.stop()
                     return "reached"
-            near_corner = turn is not None and s >= turn["s_start"] - cfg.corner_slow_m
+            near_corner = turn is not None and s >= pivot_s(turn) - cfg.corner_slow_m
             near_goal = np.isfinite(s) and s >= target_s - cfg.arrive_window_m
             if not self.estimate["localized"]:
                 speed = cfg.creep
-            elif near_corner or near_goal or obstacle_near:
+            elif near_goal or obstacle_near:
                 speed = cfg.approach
+            elif near_corner:
+                speed = cfg.corner_approach
             else:
                 speed = cfg.cruise
             self.command(speed, self.steer if self.estimate["localized"] else 0.0)
@@ -693,6 +733,8 @@ class Navigator:
             self.log_dir.mkdir(parents=True, exist_ok=True)
             cv2.imwrite(str(self.log_dir / "goal.jpg"), goal_image)
             self.log_file = open(self.log_dir / "log.jsonl", "w", encoding="utf-8")
+            if self.save_frames:
+                (self.log_dir / "frames").mkdir(exist_ok=True)
         self.t_start = self.robot.now()
         try:
             return self._run(goal_image)
@@ -751,6 +793,13 @@ class Navigator:
                 break
         result.seconds = robot.now() - self.t_start
         return result
+
+
+def pivot_s(turn: dict) -> float:
+    """Where to turn a corner in place: the middle of the recorded drives' arc through it. The arc's
+    start is too early for an in-place turn (the recorded corners arc over 1.2-3.7 m): turning left
+    there leaves the rover facing the inside wall of the corner."""
+    return 0.5 * (turn["s_start"] + turn["s_end"])
 
 
 def _jsonable(value):

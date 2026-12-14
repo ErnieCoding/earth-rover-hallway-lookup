@@ -68,8 +68,10 @@ class TurnModel:
         return self.dead_time_s + abs(deg) / (self.deg_per_s_per_angular * abs(angular))
 
     def learn(self, commanded_s: float, angular: float, turned_deg: float, rate: float) -> None:
+        # Only pulses well past the dead time (which varies by +-0.2 s) say anything about the rate;
+        # short ones taught it 128 deg/s on 2026-12-13
         moving_s = commanded_s - self.dead_time_s
-        if moving_s > 0.15 and abs(turned_deg) > 2:
+        if moving_s > 0.4 and abs(turned_deg) > 5:
             observed = abs(turned_deg) / (moving_s * abs(angular))
             self.deg_per_s_per_angular += rate * (observed - self.deg_per_s_per_angular)
 
@@ -137,7 +139,9 @@ class TurnController:
         """In-place turn of roughly `deg` degrees (positive = left). Returns the commanded duration."""
         robot, cfg = self.robot, self.cfg
         angular = cfg.angular_command * np.sign(deg)
-        duration = self.model.duration(deg, angular)
+        # A pulse shorter than the dead time + 0.2 s may not move the rover at all (0.5 s pulses turned
+        # 0-13 degrees on 2026-12-13, making corners wobble for 7 pulses)
+        duration = max(self.model.duration(deg, angular), self.model.dead_time_s + 0.2)
         start = robot.now()
         robot.command(0.0, angular)
         while robot.now() - start < duration:

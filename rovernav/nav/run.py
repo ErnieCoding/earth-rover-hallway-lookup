@@ -45,6 +45,7 @@ def main() -> None:
     parser.add_argument("--no-depth-obstacles", action="store_true",
                         help="skip the depth-based obstacle check (cones are still found by colour)")
     parser.add_argument("--no-cone-handling", action="store_true", help="ignore cones entirely")
+    parser.add_argument("--no-save-frames", action="store_true", help="do not save camera frames with the log")
     parser.add_argument("--device", default=None)
     parser.add_argument("--log-dir", type=Path, default=None)
     args = parser.parse_args()
@@ -91,7 +92,8 @@ def main() -> None:
             cfg.frame_lag_s = float(measured)
     navigator = Navigator(robot, route_map, megaloc, verifier, odometry, cfg, shadow=shadow,
                           log_dir=log_dir, use_rear=not args.no_rear, obstacle_check=obstacle_check,
-                          handle_cones=not args.no_cone_handling, known_blobs=known)
+                          handle_cones=not args.no_cone_handling, known_blobs=known,
+                          save_frames=not args.no_save_frames)
     try:
         result = navigator.run(goal)
     except KeyboardInterrupt:
